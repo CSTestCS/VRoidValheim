@@ -603,6 +603,10 @@ namespace VRoidValheim
             // Sort triangles by how their texture alpha looks: invisible, solid, or partly transparent.
             bool blendPlan = MaterialFactory.AlphaIsBlend;
             var classes = ClassifyTriangles(indices, uvs, matSrc, blendPlan);
+            // No shader in the game can do transparency: cut the transparent areas out of the mesh itself.
+            bool geometryCut = classes != null && !MaterialFactory.HasAlpha;
+            var virt = new List<VirtualVertex>();
+            var toCut = new List<int>();
             var mainList = new List<int>(indices.Length);
             var edgeList = new List<int>();
             bool anyNonSolid = false;
@@ -610,9 +614,20 @@ namespace VRoidValheim
             {
                 byte cls = classes != null ? classes[t / 3] : (byte)1;
                 if (cls != 1) anyNonSolid = true;
-                if (cls == 0 && Plugin.CullTransparentTriangles.Value) continue; // fully transparent: not needed at all
+                if (cls == 0 && (Plugin.CullTransparentTriangles.Value || geometryCut)) continue; // fully transparent: not needed at all
+                if (cls == 2 && geometryCut)
+                {
+                    toCut.Add(indices[t]); toCut.Add(indices[t + 1]); toCut.Add(indices[t + 2]);
+                    continue;
+                }
                 var target = blendPlan && cls != 1 ? edgeList : mainList;
                 target.Add(indices[t]); target.Add(indices[t + 1]); target.Add(indices[t + 2]);
+            }
+            if (toCut.Count > 0)
+            {
+                var cutPx = AlphaPixels(matSrc.MainTex);
+                mainList.AddRange(TriangleCutter.CutAll(toCut, uvs, cutPx, cutPx != null ? matSrc.MainTex.width : 1, cutPx != null ? matSrc.MainTex.height : 1,
+                    MaterialFactory.CutoffFor(matSrc), matSrc.BaseColor.a, vcount, virt));
             }
             if (anyNonSolid && Plugin.AutoDetectAlpha.Value) matSrc.NeedsAlpha = true;
             if (blendPlan && edgeList.Count > 0) matSrc.NeedsAlpha = true;
@@ -637,6 +652,23 @@ namespace VRoidValheim
             bool doubleSided = matSrc.DoubleSided && Plugin.DuplicateDoubleSided.Value;
             int total = doubleSided ? nv * 2 : nv;
 
+            // Vertices with index >= vcount were created by the triangle cutter and are blends of three originals.
+            Vector3 V3(Vector3[] arr, int o)
+            {
+                if (o < vcount) return arr[o];
+                var vv = virt[o - vcount];
+                return arr[vv.A] * vv.WA + arr[vv.B] * vv.WB + arr[vv.C] * vv.WC;
+            }
+            BoneWeight BW(int o)
+            {
+                if (o < vcount) return MakeBoneWeight(jointsD, jn, weightsD, wn, o, bones.Length);
+                var vv = virt[o - vcount];
+                return BlendBoneWeights(
+                    MakeBoneWeight(jointsD, jn, weightsD, wn, vv.A, bones.Length), vv.WA,
+                    MakeBoneWeight(jointsD, jn, weightsD, wn, vv.B, bones.Length), vv.WB,
+                    MakeBoneWeight(jointsD, jn, weightsD, wn, vv.C, bones.Length), vv.WC);
+            }
+
             var vPos = new Vector3[total];
             var vNorm = normals != null ? new Vector3[total] : null;
             var vUv = uvs != null ? new Vector2[total] : null;
@@ -644,10 +676,10 @@ namespace VRoidValheim
             for (int i = 0; i < nv; i++)
             {
                 int o = used[i];
-                vPos[i] = positions[o];
-                if (vNorm != null) vNorm[i] = normals[o];
-                if (vUv != null) vUv[i] = uvs[o];
-                if (vBw != null) vBw[i] = MakeBoneWeight(jointsD, jn, weightsD, wn, o, bones.Length);
+                vPos[i] = V3(positions, o);
+                if (vNorm != null) vNorm[i] = o < vcount ? normals[o] : V3(normals, o).normalized;
+                if (vUv != null) vUv[i] = o < vcount ? uvs[o] : virt[o - vcount].Uv;
+                if (vBw != null) vBw[i] = BW(o);
             }
             if (doubleSided)
             {
@@ -688,6 +720,10 @@ namespace VRoidValheim
             mesh.vertices = vPos;
             if (vNorm != null) mesh.normals = vNorm;
             if (vUv != null) mesh.uv = vUv;
+            // White vertex colours: some fallback shaders (sprite/particle/UI) multiply by them.
+            var white = new Color32[total];
+            for (int i = 0; i < total; i++) white[i] = new Color32(255, 255, 255, 255);
+            mesh.colors32 = white;
             if (vBw != null)
             {
                 mesh.boneWeights = vBw;
@@ -716,12 +752,12 @@ namespace VRoidValheim
                     if (tp >= 0)
                     {
                         var p = ReadVec3(tp);
-                        for (int i = 0; i < nv; i++) dPos[i] = p[used[i]];
+                        for (int i = 0; i < nv; i++) dPos[i] = V3(p, used[i]);
                     }
                     if (tn >= 0)
                     {
                         var p = ReadVec3(tn);
-                        for (int i = 0; i < nv; i++) dNorm[i] = p[used[i]];
+                        for (int i = 0; i < nv; i++) dNorm[i] = V3(p, used[i]);
                     }
                     if (doubleSided)
                         for (int i = 0; i < nv; i++) { dPos[nv + i] = dPos[i]; dNorm[nv + i] = -dNorm[i]; }
@@ -878,6 +914,26 @@ namespace VRoidValheim
                 result[t] = maxA < low ? (byte)0 : minA >= high ? (byte)1 : (byte)2;
             }
             return result;
+        }
+
+        private static BoneWeight BlendBoneWeights(BoneWeight a, float wa, BoneWeight b, float wb, BoneWeight c, float wc)
+        {
+            var acc = new Dictionary<int, float>();
+            void Add(int bone, float w) { if (w <= 0f) return; acc.TryGetValue(bone, out float cur); acc[bone] = cur + w; }
+            foreach (var (bw, f) in new[] { (a, wa), (b, wb), (c, wc) })
+            {
+                Add(bw.boneIndex0, bw.weight0 * f); Add(bw.boneIndex1, bw.weight1 * f);
+                Add(bw.boneIndex2, bw.weight2 * f); Add(bw.boneIndex3, bw.weight3 * f);
+            }
+            var top = acc.OrderByDescending(kv => kv.Value).Take(4).ToList();
+            float sum = top.Sum(kv => kv.Value);
+            if (sum <= 1e-6f) return a;
+            var r = new BoneWeight();
+            if (top.Count > 0) { r.boneIndex0 = top[0].Key; r.weight0 = top[0].Value / sum; }
+            if (top.Count > 1) { r.boneIndex1 = top[1].Key; r.weight1 = top[1].Value / sum; }
+            if (top.Count > 2) { r.boneIndex2 = top[2].Key; r.weight2 = top[2].Value / sum; }
+            if (top.Count > 3) { r.boneIndex3 = top[3].Key; r.weight3 = top[3].Value / sum; }
+            return r;
         }
 
         private void AssignMaterials()

@@ -13,7 +13,7 @@ namespace VRoidValheim
     {
         public const string Guid = "com.vroidvalheim.avatar";
         public const string Name = "VRoid Valheim";
-        public const string Version = "1.1.0";
+        public const string Version = "1.2.0";
 
         internal static ManualLogSource Log;
         internal static Plugin Instance;
@@ -40,6 +40,7 @@ namespace VRoidValheim
         private Harmony harmony;
         private float nextScan;
         private AvatarMenu menu;
+        private float worldRetestAt;
 
         private void Awake()
         {
@@ -73,7 +74,7 @@ namespace VRoidValheim
             ShaderName = Config.Bind("Rendering", "Shader", MaterialFactory.Auto, "Shader used for avatar materials. 'Auto' picks the best one available in the game. Can be changed from the in-game menu.");
             Brightness = Config.Bind("Rendering", "Brightness", 1f, new ConfigDescription("Avatar colour multiplier.", new AcceptableValueRange<float>(0.2f, 2f)));
             Smoothness = Config.Bind("Rendering", "Smoothness", 0.1f, new ConfigDescription("Avatar shininess (0 = matte).", new AcceptableValueRange<float>(0f, 1f)));
-            Transparency = Config.Bind("Rendering", "Transparency", TransparencyMode.Auto, "How see-through texture areas (eyelashes, hair tips, eye highlights) are drawn. Auto: sharp cut-out if the game supports it, otherwise smooth blending. Cutout: only cut-out. Blend: prefer smooth blending. Each method is tested in-game before use.");
+            Transparency = Config.Bind("Rendering", "Transparency", TransparencyMode.Auto, "How see-through texture areas (eyelashes, hair tips, eye highlights) are drawn. Auto: sharp cut-out shader if the game supports it, otherwise cut the transparent areas out of the mesh. Cutout: only cut-out. Blend: prefer smooth blending. Mesh: cut transparent areas out of the 3D model (works with any shader). Shader methods are tested in-game before use; if none works, Mesh is used.");
             AutoDetectAlpha = Config.Bind("Rendering", "DetectAlphaFromTextures", true, "Respect texture transparency even for materials the .vrm file marks as opaque.");
             CullTransparentTriangles = Config.Bind("Rendering", "RemoveInvisibleTriangles", true, "Remove triangles that are completely transparent in their texture when loading (requires reloading the avatar).");
             DuplicateDoubleSided = Config.Bind("Rendering", "DoubleSidedFaces", true, "Add back faces for double-sided materials such as hair (requires reloading the avatar).");
@@ -114,6 +115,18 @@ namespace VRoidValheim
                     var c = obj as Component;
                     if (c != null && c.GetComponent<AvatarController>() == null)
                         c.gameObject.AddComponent<AvatarController>();
+                }
+            }
+            // The first test may run on the main menu where few game materials are loaded. If it found no
+            // transparency shader, test again once in the world, where many more materials exist.
+            if (!MaterialFactory.PlannedInWorld && MaterialFactory.IsPlanned && !MaterialFactory.HasAlpha &&
+                Transparency.Value != TransparencyMode.Mesh && Valheim.LocalPlayer() != null && Time.unscaledTime > worldRetestAt)
+            {
+                if (worldRetestAt == 0f) worldRetestAt = Time.unscaledTime + 5f; // let the world finish loading
+                else
+                {
+                    MaterialFactory.ResetPlan();
+                    if (MaterialFactory.HasAlpha) AvatarLibrary.ReloadAll();
                 }
             }
             Settings.Tick();

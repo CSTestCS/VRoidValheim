@@ -1,6 +1,6 @@
 {
     "name": "VRoidValheim",
-    "version_number": "1.1.0",
+    "version_number": "1.2.0",
     "website_url": "https://github.com/CSTestCS/VRoidValheim",
     "description": "Replace your Viking with any VRoid Studio (.vrm) avatar. Keeps its proportions, uses Valheim animations, matches height, and lets you link outfit parts to equipment slots.",
     "dependencies": [

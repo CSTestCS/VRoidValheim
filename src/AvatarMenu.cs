@@ -350,10 +350,11 @@ namespace VRoidValheim
             GUILayout.BeginHorizontal();
             GUILayout.Label("Transparency:", GUILayout.Width(170));
             int tm = (int)Plugin.Transparency.Value;
-            int ntm = GUILayout.Toolbar(tm, new[] { "Auto", "Sharp (cut-out)", "Smooth (blend)" });
+            int ntm = GUILayout.Toolbar(tm, new[] { "Auto", "Sharp", "Smooth", "Cut mesh" });
             if (ntm != tm) Plugin.Transparency.Value = (TransparencyMode)ntm;
             GUILayout.EndHorizontal();
             GUILayout.Label("In use: " + MaterialFactory.AlphaMethod, smallStyle);
+            GUILayout.Label("Sharp = cut-out shader, Smooth = blended edges, Cut mesh = removes see-through areas from the 3D model (works on every PC).", smallStyle);
             GUILayout.Label("Surfaces: " + MaterialFactory.OpaqueMethod, smallStyle);
 
             bool det = GUILayout.Toggle(Plugin.AutoDetectAlpha.Value, " Detect transparency from textures");

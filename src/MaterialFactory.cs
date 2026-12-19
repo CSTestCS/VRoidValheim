@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -7,9 +8,10 @@ namespace VRoidValheim
 {
     internal enum TransparencyMode
     {
-        Auto,   // alpha-test if the game supports it, otherwise alpha-blend
+        Auto,   // alpha-test if the game supports it, otherwise cut the mesh
         Cutout, // only alpha-test (sharp edges)
         Blend,  // prefer alpha-blend (soft edges)
+        Mesh,   // never rely on shaders: cut transparent areas out of the mesh
     }
 
     /// <summary>
@@ -48,11 +50,15 @@ namespace VRoidValheim
         private static Material opaqueProto, alphaProto;
 
         public static string OpaqueMethod => opaqueRecipe?.Name ?? "?";
-        public static string AlphaMethod => !planned ? "?" : alphaRecipe == null ? "none found (transparent parts are trimmed instead)" : alphaRecipe.Name + (alphaRecipe.Blend ? " (blend)" : " (cutout)");
+        public static string AlphaMethod => !planned ? "?" : alphaRecipe == null ? "cut out of the mesh (no game shader supports transparency)" : alphaRecipe.Name + (alphaRecipe.Blend ? " (blend)" : " (cutout)");
+
+        /// <summary>True once the test has run while the player was in the world (where most game materials are loaded).</summary>
+        public static bool PlannedInWorld { get; private set; }
 
         /// <summary>True when transparent parts are drawn with alpha blending (meshes are then split into solid + edge triangles).</summary>
         public static bool AlphaIsBlend { get { EnsurePlan(); return alphaRecipe != null && alphaRecipe.Blend; } }
         public static bool HasAlpha { get { EnsurePlan(); return alphaRecipe != null; } }
+        public static bool IsPlanned => planned;
 
         public static List<string> AvailableShaders()
         {
@@ -176,7 +182,8 @@ namespace VRoidValheim
         private static IEnumerable<Recipe> BlendCandidates()
         {
             yield return ShaderRecipe("Standard", "BLEND", true);
-            foreach (var n in new[] { "Legacy Shaders/Transparent/Diffuse", "Legacy Shaders/Transparent/VertexLit", "Unlit/Transparent", "Sprites/Default", "UI/Default" })
+            foreach (var n in new[] { "Legacy Shaders/Transparent/Diffuse", "Legacy Shaders/Transparent/VertexLit", "Unlit/Transparent",
+                                      "Sprites/Default", "Legacy Shaders/Particles/Alpha Blended", "Mobile/Particles/Alpha Blended", "UI/Default" })
                 yield return ShaderRecipe(n, "BLEND", true);
             foreach (var m in GameMaterials(cutout: false)) yield return CloneRecipe(m, true);
         }
@@ -184,27 +191,30 @@ namespace VRoidValheim
         /// <summary>Loaded game materials that use alpha testing (cutout) or alpha blending, one per shader variant.</summary>
         private static List<Material> GameMaterials(bool cutout)
         {
-            var result = new List<Material>();
+            var scored = new List<(Material m, int score)>();
             var seen = new HashSet<string>();
             Material[] all;
             try { all = Resources.FindObjectsOfTypeAll<Material>(); }
-            catch { return result; }
+            catch { return new List<Material>(); }
             foreach (var m in all)
             {
                 if (!m || !m.shader || !m.shader.isSupported || !m.HasProperty("_MainTex")) continue;
                 if (m.shader.name.StartsWith("Hidden/", StringComparison.Ordinal)) continue;
-                bool isCutout = m.IsKeywordEnabled("_ALPHATEST_ON") || m.GetTag("RenderType", false) == "TransparentCutout";
-                bool isBlend = m.renderQueue >= 2900 && m.GetTag("RenderType", false) == "Transparent" && m.renderQueue < 4000;
+                string rt = m.GetTag("RenderType", true);
+                bool isBlend = m.renderQueue >= 2900 && m.renderQueue < 4000;
+                // Any material with a _Cutoff property might alpha-test; the render test decides.
+                bool isCutout = m.HasProperty("_Cutoff") && m.renderQueue < 2900;
                 if (cutout ? !isCutout : !isBlend) continue;
-                if (cutout && !m.HasProperty("_Cutoff")) continue;
                 string key = m.shader.name + "|" + string.Join(",", m.shaderKeywords);
                 if (!seen.Add(key)) continue;
-                // Prefer the Standard shader and Valheim's character shaders.
-                if (m.shader.name == "Standard" || m.shader.name.Contains("Creature") || m.shader.name.Contains("Player")) result.Insert(0, m);
-                else result.Add(m);
-                if (result.Count >= 12) break;
+                bool likely = cutout
+                    ? m.IsKeywordEnabled("_ALPHATEST_ON") || rt == "TransparentCutout" || (m.renderQueue >= 2400 && m.renderQueue < 2900)
+                    : rt == "Transparent";
+                bool preferred = m.shader.name == "Standard" || m.shader.name.Contains("Creature") || m.shader.name.Contains("Player");
+                scored.Add((m, (likely ? 2 : 0) + (preferred ? 1 : 0)));
             }
-            return result;
+            // Most promising first; keep the list short so testing stays quick.
+            return scored.OrderByDescending(x => x.score).Take(40).Select(x => x.m).ToList();
         }
 
         // ------------------------------------------------------------------ planning / probing
@@ -213,6 +223,7 @@ namespace VRoidValheim
         {
             if (planned) return;
             planned = true;
+            PlannedInWorld = Valheim.LocalPlayer() != null;
 
             foreach (var r in OpaqueCandidates())
             {
@@ -236,7 +247,8 @@ namespace VRoidValheim
             {
                 case TransparencyMode.Cutout: alphaOrder.AddRange(CutoutCandidates()); break;
                 case TransparencyMode.Blend: alphaOrder.AddRange(BlendCandidates()); alphaOrder.AddRange(CutoutCandidates()); break;
-                default: alphaOrder.AddRange(CutoutCandidates()); alphaOrder.AddRange(BlendCandidates()); break;
+                case TransparencyMode.Mesh: break;
+                default: alphaOrder.AddRange(CutoutCandidates()); break; // then mesh cutting (reliable, sharp edges)
             }
             foreach (var r in alphaOrder)
             {
@@ -248,7 +260,7 @@ namespace VRoidValheim
                 }
             }
 
-            if (alphaRecipe == null && !probingWorks)
+            if (alphaRecipe == null && !probingWorks && Plugin.Transparency.Value != TransparencyMode.Mesh)
             {
                 // The test itself could not run, so nothing was verified; use the standard cut-out setup unverified.
                 foreach (var r in CutoutCandidates()) if (r != null) { alphaRecipe = r; break; }
@@ -291,6 +303,7 @@ namespace VRoidValheim
                     normals = new[] { Vector3.back, Vector3.back, Vector3.back, Vector3.back },
                     uv = new[] { new Vector2(0, 0), new Vector2(0, 1), new Vector2(1, 1), new Vector2(1, 0) },
                     triangles = new[] { 0, 1, 2, 0, 2, 3 },
+                    colors32 = new[] { new Color32(255, 255, 255, 255), new Color32(255, 255, 255, 255), new Color32(255, 255, 255, 255), new Color32(255, 255, 255, 255) },
                 };
                 var origin = new Vector3(43210f, -7000f, 43210f);
                 quad = new GameObject("VRoidValheim_Probe") { hideFlags = HideFlags.HideAndDontSave, layer = ProbeLayer };
@@ -341,14 +354,15 @@ namespace VRoidValheim
                     Color right = read.GetPixel(24, 16);
                     bool leftDrawn = !IsBackground(left) && !IsErrorPink(left);
                     bool rightClear = IsBackground(right);
-                    Plugin.Log.LogDebug($"Probe {recipe.Name} [{path}] left={left} right={right}");
-                    if (!leftDrawn || (expectClip && !rightClear)) return false;
+                    bool ok = leftDrawn && (!expectClip || rightClear);
+                    Plugin.Log.LogInfo($"Shader test {(ok ? "PASSED" : "failed")}: {recipe.Name}{(expectClip ? (recipe.Blend ? " [blend]" : " [cutout]") : " [opaque]")} ({path}) solid={(Color32)left} transparent={(Color32)right}");
+                    if (!ok) return false;
                 }
                 return true;
             }
             catch (Exception e)
             {
-                Plugin.Log.LogDebug("Probe of " + recipe.Name + " failed: " + e.Message);
+                Plugin.Log.LogInfo("Shader test error for " + recipe.Name + ": " + e.Message);
                 return false;
             }
             finally
@@ -424,6 +438,7 @@ namespace VRoidValheim
             if (m.HasProperty("_MainTex")) m.SetTexture("_MainTex", tex);
             if (m.HasProperty("_BaseMap")) m.SetTexture("_BaseMap", tex);
             if (m.HasProperty("_Color")) m.SetColor("_Color", color);
+            if (m.HasProperty("_TintColor")) m.SetColor("_TintColor", new Color(0.5f * color.r, 0.5f * color.g, 0.5f * color.b, 0.5f * color.a));
             if (m.HasProperty("_Cutoff")) m.SetFloat("_Cutoff", cutoff);
             if (m.HasProperty("_Glossiness")) m.SetFloat("_Glossiness", Plugin.Smoothness.Value);
             if (m.HasProperty("_Metallic")) m.SetFloat("_Metallic", 0f);
