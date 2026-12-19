@@ -66,6 +66,7 @@ Other players need this mod and **the same `.vrm` file** (same file name) in the
 
 ## If something looks wrong
 * **Avatar too dark, pink, or see-through:** F8 → Display → *Shader*. Try the other options. *Brightness* and *Shininess* are there too.
+* **Black or jagged edges around eyelashes, eyes or hair:** F8 → Display → *Transparency*. Try *Smooth (blend)*. The line under it shows which method passed the in-game test.
 * **Feet float or sink a little:** F8 → Avatar → *Raise/lower*.
 * **Wrong size:** F8 → Avatar → *Height*.
 * All options are also in `BepInEx/config/com.vroidvalheim.avatar.cfg`, or in your mod manager's config editor.

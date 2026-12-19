@@ -72,6 +72,7 @@ namespace VRoidValheim
                 images = new Texture2D[(Json.Arr(gltf, "images") ?? new List<object>()).Count];
                 LoadMaterials();
                 BuildMeshes();
+                AssignMaterials();
                 BuildHumanoid();
                 if (vrmVersion == 0) ReadVrm0Secondary(); else ReadVrm1Springs();
                 ReadBlink();
@@ -448,10 +449,49 @@ namespace VRoidValheim
                 if (bc != null && bc.Length >= 4) ms.BaseColor = new Color(bc[0], bc[1], bc[2], bc[3]);
                 var em = Json.Floats(m, "emissiveFactor");
                 if (em != null && em.Length >= 3) ms.Emissive = new Color(em[0], em[1], em[2]);
+                ApplyVrm0MaterialProperties(ms, i);
+                ms.NeedsAlpha = ms.AlphaMode != "OPAQUE" || ms.BaseColor.a < 0.999f;
                 materials[i] = ms;
                 result.Materials.Add(ms);
             }
-            foreach (var ms in materials) ms.Material = MaterialFactory.Create(ms);
+        }
+
+        /// <summary>
+        /// VRM 0.x keeps the real MToon render mode in extensions.VRM.materialProperties; some exporters
+        /// leave the glTF alphaMode at OPAQUE, so trust the MToon settings when they say otherwise.
+        /// </summary>
+        private void ApplyVrm0MaterialProperties(MaterialSource ms, int index)
+        {
+            if (vrmVersion != 0) return;
+            var props = Json.Arr(Json.Obj(Json.Obj(gltf, "extensions"), "VRM"), "materialProperties");
+            if (props == null) return;
+            object p = null;
+            foreach (var cand in props)
+                if (Json.Str(cand, "name") == ms.Name) { p = cand; break; }
+            if (p == null && index < props.Count) p = props[index];
+            if (p == null) return;
+
+            string shader = Json.Str(p, "shader") ?? "";
+            var floats = Json.Obj(p, "floatProperties");
+            string mode = null;
+            if (shader.Contains("MToon") && Json.Has(floats, "_BlendMode"))
+            {
+                int bm = (int)Json.Num(floats, "_BlendMode");
+                mode = bm == 1 ? "MASK" : bm >= 2 ? "BLEND" : null;
+            }
+            else if (shader.Contains("Cutout")) mode = "MASK";
+            else if (shader.Contains("Transparent")) mode = "BLEND";
+            if (mode != null && ms.AlphaMode == "OPAQUE")
+            {
+                ms.AlphaMode = mode;
+                if (mode == "MASK" && Json.Has(floats, "_Cutoff")) ms.AlphaCutoff = (float)Json.Num(floats, "_Cutoff", 0.5);
+            }
+        }
+
+        private void CreateUnityMaterials(MaterialSource ms)
+        {
+            if (ms.OpaqueMat == null) ms.OpaqueMat = MaterialFactory.CreateOpaque(ms);
+            if (ms.NeedsAlpha && ms.AlphaMat == null) ms.AlphaMat = MaterialFactory.CreateAlpha(ms);
         }
 
         private MaterialSource defaultMaterial;
@@ -461,7 +501,6 @@ namespace VRoidValheim
             if (defaultMaterial == null)
             {
                 defaultMaterial = new MaterialSource { Name = "default" };
-                defaultMaterial.Material = MaterialFactory.Create(defaultMaterial);
                 result.Materials.Add(defaultMaterial);
             }
             return defaultMaterial;
@@ -561,10 +600,24 @@ namespace VRoidValheim
 
             var matSrc = MaterialAt(Json.Int(prim, "material", -1));
 
-            // Drop triangles that are fully transparent in the texture. Works with any shader, even one
-            // without alpha testing, so eyelashes/eye highlights don't turn into solid quads.
-            if (matSrc.AlphaMode != "OPAQUE" && matSrc.MainTex != null && uvs != null && Plugin.CullTransparentTriangles.Value)
-                indices = CullTransparent(indices, uvs, matSrc);
+            // Sort triangles by how their texture alpha looks: invisible, solid, or partly transparent.
+            bool blendPlan = MaterialFactory.AlphaIsBlend;
+            var classes = ClassifyTriangles(indices, uvs, matSrc, blendPlan);
+            var mainList = new List<int>(indices.Length);
+            var edgeList = new List<int>();
+            bool anyNonSolid = false;
+            for (int t = 0; t + 2 < indices.Length; t += 3)
+            {
+                byte cls = classes != null ? classes[t / 3] : (byte)1;
+                if (cls != 1) anyNonSolid = true;
+                if (cls == 0 && Plugin.CullTransparentTriangles.Value) continue; // fully transparent: not needed at all
+                var target = blendPlan && cls != 1 ? edgeList : mainList;
+                target.Add(indices[t]); target.Add(indices[t + 1]); target.Add(indices[t + 2]);
+            }
+            if (anyNonSolid && Plugin.AutoDetectAlpha.Value) matSrc.NeedsAlpha = true;
+            if (blendPlan && edgeList.Count > 0) matSrc.NeedsAlpha = true;
+            indices = mainList.Concat(edgeList).ToArray();
+            int mainTriCount = mainList.Count / 3;
 
             if (indices.Length < 3) return;
 
@@ -607,19 +660,28 @@ namespace VRoidValheim
                 }
             }
 
-            int triCount = indices.Length / 3;
-            var tris = new int[(doubleSided ? 2 : 1) * triCount * 3];
-            for (int t = 0; t < triCount; t++)
+            // Submesh 0: solid triangles; submesh 1: partly transparent ones (only when alpha blending is used).
+            int[] BuildTris(int from, int count)
             {
-                int a = remap[indices[t * 3]], b = remap[indices[t * 3 + 1]], c = remap[indices[t * 3 + 2]];
-                // Mirroring the axis flips the handedness, so reverse winding.
-                tris[t * 3] = a; tris[t * 3 + 1] = c; tris[t * 3 + 2] = b;
-                if (doubleSided)
+                var tl = new int[(doubleSided ? 2 : 1) * count * 3];
+                for (int k = 0; k < count; k++)
                 {
-                    int o = (triCount + t) * 3;
-                    tris[o] = nv + a; tris[o + 1] = nv + b; tris[o + 2] = nv + c;
+                    int t = from + k;
+                    int a = remap[indices[t * 3]], b = remap[indices[t * 3 + 1]], c = remap[indices[t * 3 + 2]];
+                    // Mirroring the axis flips the handedness, so reverse winding.
+                    tl[k * 3] = a; tl[k * 3 + 1] = c; tl[k * 3 + 2] = b;
+                    if (doubleSided)
+                    {
+                        int o = (count + k) * 3;
+                        tl[o] = nv + a; tl[o + 1] = nv + b; tl[o + 2] = nv + c;
+                    }
                 }
+                return tl;
             }
+            int triCount = indices.Length / 3;
+            var mainTris = BuildTris(0, mainTriCount);
+            var edgeTris = BuildTris(mainTriCount, triCount - mainTriCount);
+            bool split = edgeTris.Length > 0;
 
             var mesh = new Mesh { name = meshName + "_" + primIndex };
             if (total > 65000) mesh.indexFormat = IndexFormat.UInt32;
@@ -631,7 +693,13 @@ namespace VRoidValheim
                 mesh.boneWeights = vBw;
                 mesh.bindposes = bindposes;
             }
-            mesh.triangles = tris;
+            if (split)
+            {
+                mesh.subMeshCount = 2;
+                mesh.SetTriangles(mainTris, 0);
+                mesh.SetTriangles(edgeTris, 1);
+            }
+            else mesh.triangles = mainTris;
             if (vNorm == null) mesh.RecalculateNormals();
 
             // Morph targets (blend shapes) – needed for blinking.
@@ -672,7 +740,7 @@ namespace VRoidValheim
             go.transform.SetParent(parentT, false);
             var smr = go.AddComponent<SkinnedMeshRenderer>();
             smr.sharedMesh = mesh;
-            smr.sharedMaterial = matSrc.Material;
+            pendingMaterials.Add((smr, matSrc, split, mainTris.Length > 0));
             smr.updateWhenOffscreen = true;
             smr.shadowCastingMode = ShadowCastingMode.On;
             smr.receiveShadows = true;
@@ -739,32 +807,92 @@ namespace VRoidValheim
             };
         }
 
-        private static int[] CullTransparent(int[] indices, Vector2[] uvs, MaterialSource m)
+        // ----------------------------------------------------------------- alpha analysis
+
+        private readonly List<(SkinnedMeshRenderer smr, MaterialSource ms, bool split, bool hasMain)> pendingMaterials =
+            new List<(SkinnedMeshRenderer, MaterialSource, bool, bool)>();
+        private readonly Dictionary<Texture2D, Color32[]> alphaPixels = new Dictionary<Texture2D, Color32[]>();
+
+        /// <summary>Pixels of a texture that contains transparency, or null if it is fully opaque.</summary>
+        private Color32[] AlphaPixels(Texture2D tex)
         {
-            var tex = m.MainTex;
-            if (!tex.isReadable) return indices;
-            float threshold = m.AlphaMode == "MASK" ? m.AlphaCutoff : 0.02f;
-            float baseA = m.BaseColor.a;
-            var keep = new List<int>(indices.Length);
-            for (int t = 0; t + 2 < indices.Length; t += 3)
+            if (tex == null) return null;
+            if (alphaPixels.TryGetValue(tex, out var px)) return px;
+            px = null;
+            try
             {
-                Vector2 a = uvs[indices[t]], b = uvs[indices[t + 1]], c = uvs[indices[t + 2]];
-                bool visible = false;
-                // sample a small grid of barycentric points
-                for (int i = 0; i <= 4 && !visible; i++)
-                for (int k = 0; k <= 4 - i && !visible; k++)
+                if (tex.isReadable)
                 {
-                    float u = i / 4f, v = k / 4f, w = 1f - u - v;
-                    var p = a * u + b * v + c * w;
-                    // UVs were flipped (v = 1 - v) for Unity, GetPixelBilinear uses Unity's convention.
-                    if (tex.GetPixelBilinear(p.x, p.y).a * baseA >= threshold) visible = true;
-                }
-                if (visible)
-                {
-                    keep.Add(indices[t]); keep.Add(indices[t + 1]); keep.Add(indices[t + 2]);
+                    var all = tex.GetPixels32();
+                    for (int i = 0; i < all.Length; i++)
+                        if (all[i].a < 250) { px = all; break; }
                 }
             }
-            return keep.ToArray();
+            catch (Exception e)
+            {
+                Plugin.Log.LogDebug("Cannot read alpha of " + tex.name + ": " + e.Message);
+            }
+            alphaPixels[tex] = px;
+            return px;
+        }
+
+        /// <summary>
+        /// Per triangle: 0 = completely transparent, 1 = solid, 2 = partly transparent.
+        /// Null when the material has no transparency at all.
+        /// </summary>
+        private byte[] ClassifyTriangles(int[] indices, Vector2[] uvs, MaterialSource m, bool blendPlan)
+        {
+            float baseA = m.BaseColor.a;
+            var px = AlphaPixels(m.MainTex);
+            if (uvs == null || (px == null && baseA >= 0.999f)) return null;
+
+            int w = px != null ? m.MainTex.width : 1, h = px != null ? m.MainTex.height : 1;
+            float cut = MaterialFactory.CutoffFor(m);
+            float low = blendPlan ? 0.02f : cut;
+            float high = blendPlan ? 0.98f : cut;
+
+            float Alpha(Vector2 uv)
+            {
+                if (px == null) return baseA;
+                int x = (int)Math.Floor(uv.x * w) % w; if (x < 0) x += w;
+                int y = (int)Math.Floor(uv.y * h) % h; if (y < 0) y += h;
+                return px[y * w + x].a / 255f * baseA;
+            }
+
+            var result = new byte[indices.Length / 3];
+            var size = new Vector2(w, h);
+            for (int t = 0; t < result.Length; t++)
+            {
+                Vector2 a = uvs[indices[t * 3]], b = uvs[indices[t * 3 + 1]], c = uvs[indices[t * 3 + 2]];
+                float edge = Mathf.Max(Vector2.Scale(a - b, size).magnitude, Mathf.Max(Vector2.Scale(b - c, size).magnitude, Vector2.Scale(c - a, size).magnitude));
+                int n = Mathf.Clamp(Mathf.CeilToInt(edge / 2f), 1, 32); // roughly one sample every 2 texels
+                float minA = Alpha((a + b + c) / 3f), maxA = minA;
+                for (int i = 0; i <= n && !(minA < low && maxA >= high); i++)
+                for (int k = 0; k <= n - i; k++)
+                {
+                    float u = (float)i / n, v = (float)k / n;
+                    float al = Alpha(a * u + b * v + c * (1f - u - v));
+                    if (al < minA) minA = al;
+                    if (al > maxA) maxA = al;
+                }
+                result[t] = maxA < low ? (byte)0 : minA >= high ? (byte)1 : (byte)2;
+            }
+            return result;
+        }
+
+        private void AssignMaterials()
+        {
+            bool blendPlan = MaterialFactory.AlphaIsBlend;
+            foreach (var p in pendingMaterials)
+            {
+                CreateUnityMaterials(p.ms);
+                var alpha = p.ms.AlphaMat != null ? p.ms.AlphaMat : p.ms.OpaqueMat;
+                if (blendPlan)
+                    p.smr.sharedMaterials = p.split ? new[] { p.ms.OpaqueMat, alpha } : new[] { p.ms.OpaqueMat };
+                else
+                    p.smr.sharedMaterial = p.ms.NeedsAlpha ? alpha : p.ms.OpaqueMat;
+            }
+            pendingMaterials.Clear();
         }
 
         // ----------------------------------------------------------------- humanoid

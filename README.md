@@ -6,8 +6,8 @@ A BepInEx mod for Valheim (Steam, Unity 6 builds from patch 0.221.10 onward). It
 
 | File | Use it if... |
 |---|---|
-| `VRoidValheim-1.0.0-ManualInstall.zip` | you don't use a mod manager. Drag its contents into your Valheim folder. BepInEx is included. |
-| `VRoidValheim-1.0.0-Thunderstore.zip` | you use r2modman / Thunderstore Mod Manager / Gale (*Import local mod*). |
+| `VRoidValheim-1.1.0-ManualInstall.zip` | you don't use a mod manager. Drag its contents into your Valheim folder. BepInEx is included. |
+| `VRoidValheim-1.1.0-Thunderstore.zip` | you use r2modman / Thunderstore Mod Manager / Gale (*Import local mod*). |
 
 [package/README.md](package/README.md) explains how to install and play.
 

@@ -346,14 +346,22 @@ namespace VRoidValheim
             if (Math.Abs(sm - Plugin.Smoothness.Value) > 0.005f) Plugin.Smoothness.Value = Mathf.Round(sm * 100f) / 100f;
             GUILayout.EndHorizontal();
 
-            Plugin.TransparentAsCutout.Value = GUILayout.Toggle(Plugin.TransparentAsCutout.Value, " Draw semi-transparent parts as cut-out (recommended)");
-            bool cull = GUILayout.Toggle(Plugin.CullTransparentTriangles.Value, " Remove invisible triangles (needs reload)");
-            bool dbl = GUILayout.Toggle(Plugin.DuplicateDoubleSided.Value, " Double-sided hair/clothes (needs reload)");
-            if (cull != Plugin.CullTransparentTriangles.Value || dbl != Plugin.DuplicateDoubleSided.Value)
-            {
-                Plugin.CullTransparentTriangles.Value = cull;
-                Plugin.DuplicateDoubleSided.Value = dbl;
-            }
+            GUILayout.Space(6);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Transparency:", GUILayout.Width(170));
+            int tm = (int)Plugin.Transparency.Value;
+            int ntm = GUILayout.Toolbar(tm, new[] { "Auto", "Sharp (cut-out)", "Smooth (blend)" });
+            if (ntm != tm) Plugin.Transparency.Value = (TransparencyMode)ntm;
+            GUILayout.EndHorizontal();
+            GUILayout.Label("In use: " + MaterialFactory.AlphaMethod, smallStyle);
+            GUILayout.Label("Surfaces: " + MaterialFactory.OpaqueMethod, smallStyle);
+
+            bool det = GUILayout.Toggle(Plugin.AutoDetectAlpha.Value, " Detect transparency from textures");
+            bool cull = GUILayout.Toggle(Plugin.CullTransparentTriangles.Value, " Remove invisible triangles");
+            bool dbl = GUILayout.Toggle(Plugin.DuplicateDoubleSided.Value, " Double-sided hair/clothes");
+            if (det != Plugin.AutoDetectAlpha.Value) Plugin.AutoDetectAlpha.Value = det;
+            if (cull != Plugin.CullTransparentTriangles.Value) Plugin.CullTransparentTriangles.Value = cull;
+            if (dbl != Plugin.DuplicateDoubleSided.Value) Plugin.DuplicateDoubleSided.Value = dbl;
 
             GUILayout.Space(6);
             if (ctrl != null && ctrl.Avatar != null && GUILayout.Button("Reload avatar from disk"))

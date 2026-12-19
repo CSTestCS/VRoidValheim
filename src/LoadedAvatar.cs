@@ -65,7 +65,11 @@ namespace VRoidValheim
         public void Destroy()
         {
             if (Template) Object.Destroy(Template);
-            foreach (var m in Materials) if (m.Material) Object.Destroy(m.Material);
+            foreach (var m in Materials)
+            {
+                if (m.OpaqueMat) Object.Destroy(m.OpaqueMat);
+                if (m.AlphaMat) Object.Destroy(m.AlphaMat);
+            }
             foreach (var t in Textures) if (t) Object.Destroy(t);
             if (Avatar) Object.Destroy(Avatar);
         }
@@ -82,6 +86,8 @@ namespace VRoidValheim
         public bool DoubleSided;
         public Texture2D EmissiveTex;
         public Color Emissive = Color.black;
-        public Material Material;
+        public bool NeedsAlpha;          // texture alpha must be respected (from the file or detected from the texture)
+        public Material OpaqueMat;
+        public Material AlphaMat;
     }
 }

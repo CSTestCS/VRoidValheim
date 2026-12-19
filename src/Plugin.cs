@@ -13,7 +13,7 @@ namespace VRoidValheim
     {
         public const string Guid = "com.vroidvalheim.avatar";
         public const string Name = "VRoid Valheim";
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
 
         internal static ManualLogSource Log;
         internal static Plugin Instance;
@@ -31,7 +31,8 @@ namespace VRoidValheim
         internal static ConfigEntry<string> ShaderName;
         internal static ConfigEntry<float> Brightness;
         internal static ConfigEntry<float> Smoothness;
-        internal static ConfigEntry<bool> TransparentAsCutout;
+        internal static ConfigEntry<TransparencyMode> Transparency;
+        internal static ConfigEntry<bool> AutoDetectAlpha;
         internal static ConfigEntry<bool> CullTransparentTriangles;
         internal static ConfigEntry<bool> DuplicateDoubleSided;
         internal static ConfigEntry<float> MenuScale;
@@ -72,14 +73,18 @@ namespace VRoidValheim
             ShaderName = Config.Bind("Rendering", "Shader", MaterialFactory.Auto, "Shader used for avatar materials. 'Auto' picks the best one available in the game. Can be changed from the in-game menu.");
             Brightness = Config.Bind("Rendering", "Brightness", 1f, new ConfigDescription("Avatar colour multiplier.", new AcceptableValueRange<float>(0.2f, 2f)));
             Smoothness = Config.Bind("Rendering", "Smoothness", 0.1f, new ConfigDescription("Avatar shininess (0 = matte).", new AcceptableValueRange<float>(0f, 1f)));
-            TransparentAsCutout = Config.Bind("Rendering", "TransparentAsCutout", true, "Draw semi-transparent parts (eye highlights, blush) as cut-out. Avoids sorting problems.");
+            Transparency = Config.Bind("Rendering", "Transparency", TransparencyMode.Auto, "How see-through texture areas (eyelashes, hair tips, eye highlights) are drawn. Auto: sharp cut-out if the game supports it, otherwise smooth blending. Cutout: only cut-out. Blend: prefer smooth blending. Each method is tested in-game before use.");
+            AutoDetectAlpha = Config.Bind("Rendering", "DetectAlphaFromTextures", true, "Respect texture transparency even for materials the .vrm file marks as opaque.");
             CullTransparentTriangles = Config.Bind("Rendering", "RemoveInvisibleTriangles", true, "Remove triangles that are completely transparent in their texture when loading (requires reloading the avatar).");
             DuplicateDoubleSided = Config.Bind("Rendering", "DoubleSidedFaces", true, "Add back faces for double-sided materials such as hair (requires reloading the avatar).");
 
             Brightness.SettingChanged += (_, __) => MaterialFactory.ReapplyAll(AvatarLibrary.Loaded);
             Smoothness.SettingChanged += (_, __) => MaterialFactory.ReapplyAll(AvatarLibrary.Loaded);
-            TransparentAsCutout.SettingChanged += (_, __) => MaterialFactory.ReapplyAll(AvatarLibrary.Loaded);
-            ShaderName.SettingChanged += (_, __) => MaterialFactory.ReapplyAll(AvatarLibrary.Loaded);
+            ShaderName.SettingChanged += (_, __) => { MaterialFactory.ResetPlan(); AvatarLibrary.ReloadAll(); };
+            Transparency.SettingChanged += (_, __) => { MaterialFactory.ResetPlan(); AvatarLibrary.ReloadAll(); };
+            AutoDetectAlpha.SettingChanged += (_, __) => AvatarLibrary.ReloadAll();
+            CullTransparentTriangles.SettingChanged += (_, __) => AvatarLibrary.ReloadAll();
+            DuplicateDoubleSided.SettingChanged += (_, __) => AvatarLibrary.ReloadAll();
             Enabled.SettingChanged += (_, __) => Settings.MarkDirty();
             GlobalHeight.SettingChanged += (_, __) => Settings.MarkDirty();
             ShowOtherPlayers.SettingChanged += (_, __) => Settings.MarkDirty();

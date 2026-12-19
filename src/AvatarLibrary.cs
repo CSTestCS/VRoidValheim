@@ -120,5 +120,11 @@ namespace VRoidValheim
         }
 
         public static void ClearErrors() => Errors.Clear();
+
+        /// <summary>Re-reads every loaded avatar (needed after changing rendering options that affect meshes).</summary>
+        public static void ReloadAll()
+        {
+            foreach (var name in cache.Keys.ToList()) Reload(name);
+        }
     }
 }
